@@ -2,6 +2,7 @@
 #include <dv-processing/io/mono_camera_writer.hpp>
 #include "rgb_recorder.hpp"
 #include "exposure_sync.hpp"
+#include "power_monitor.hpp"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -81,6 +82,8 @@ struct Settings {
     bool rgbUltraShortExposure = false;
     int rgbExposureUs = 1000;
     int rgbFrameRateLimitFps = 0;
+    bool powerMonitoring = true;
+    bool upsHatBMonitoring = false;
 };
 
 RgbCaptureOptions rgbOptions(const Settings &settings) {
@@ -108,6 +111,8 @@ Settings loadSavedSettings() {
     settings.rgbUltraShortExposure = saved.value("rgbUltraShortExposure", false).toBool();
     settings.rgbExposureUs = std::clamp(saved.value("rgbExposureUs", 1000).toInt(), 1, 1'000'000);
     settings.rgbFrameRateLimitFps = std::clamp(saved.value("rgbFrameRateLimitFps", 0).toInt(), 0, 56);
+    settings.powerMonitoring = saved.value("powerMonitoring", true).toBool();
+    settings.upsHatBMonitoring = saved.value("upsHatBMonitoring", false).toBool();
     if (!settings.recordEvents && !settings.recordRgb) settings.recordEvents = true;
     return settings;
 }
@@ -128,6 +133,8 @@ void saveSettings(const Settings &settings) {
     saved.setValue("rgbUltraShortExposure", settings.rgbUltraShortExposure);
     saved.setValue("rgbExposureUs", settings.rgbExposureUs);
     saved.setValue("rgbFrameRateLimitFps", settings.rgbFrameRateLimitFps);
+    saved.setValue("powerMonitoring", settings.powerMonitoring);
+    saved.setValue("upsHatBMonitoring", settings.upsHatBMonitoring);
 }
 
 fs::path nativePath(const QString &path) {
@@ -231,12 +238,12 @@ std::optional<CpuTicks> systemCpuTicks() {
     return std::nullopt;
 }
 
-std::string csvNumber(const std::optional<double> value) {
+std::string csvNumber(const std::optional<double> value, int precision = 2) {
     if (!value || !std::isfinite(*value)) {
         return {};
     }
     std::ostringstream text;
-    text << std::fixed << std::setprecision(2) << *value;
+    text << std::fixed << std::setprecision(precision) << *value;
     return text.str();
 }
 
@@ -473,6 +480,8 @@ private:
             {"performance_monitoring", session.settings.performanceMonitoring},
             {"temperature_monitoring", session.settings.temperatureMonitoring},
             {"storage_monitoring", session.settings.storageMonitoring},
+            {"power_monitoring", session.settings.powerMonitoring},
+            {"ups_hat_b_monitoring", session.settings.powerMonitoring && session.settings.upsHatBMonitoring},
             {"storage_device", QString::fromStdString(session.storageDeviceName)},
             {"session_folder", QString::fromStdString(session.directory.filename().string())},
             {"aedat_file", session.settings.recordEvents
@@ -594,7 +603,21 @@ private:
             {"rgb_incomplete_frames", "RGB incomplete frames, cumulative"},
             {"rgb_queue_overflows", "RGB writer queue overflows, cumulative"},
             {"rgb_queue_depth", "RGB writer queue occupancy (frames)"},
-            {"rgb_max_queue_depth", "RGB writer queue high-water mark (frames)"}
+            {"rgb_max_queue_depth", "RGB writer queue high-water mark (frames)"},
+            {"pi_supply_voltage_v", "Pi 5 V supply (V)"},
+            {"usb_fan_limit_ma", "Configured USB/fan current limit (mA)"},
+            {"pi_supply_below_4_8v", "Pi supply below 4.8 V (0/1)"},
+            {"pi_undervoltage_active", "Pi undervoltage active (0/1)"},
+            {"pi_undervoltage_since_boot", "Pi undervoltage seen since boot (0/1)"},
+            {"pi_throttling_active", "Pi throttling active (0/1)"},
+            {"pi_throttling_since_boot", "Pi throttling seen since boot (0/1)"},
+            {"usb_device_removals_total", "USB device removals since monitor start"},
+            {"pi_throttle_flags", "Pi firmware status bitmask (decimal)"},
+            {"ups_battery_voltage_v", "UPS battery bus voltage (V)"},
+            {"ups_battery_current_a", "UPS battery current (A, negative = discharge)"},
+            {"ups_battery_power_w", "UPS battery power (W, negative = discharge)"},
+            {"ups_battery_level_est_pct", "UPS battery level, voltage estimate (%)"},
+            {"power_sample_age_ms", "Age of latest power sample (ms)"}
         };
 
         QStringList columns;
@@ -736,7 +759,10 @@ private:
             QString("- Performance / temperature / storage monitoring: %1 / %2 / %3")
                 .arg(session.settings.performanceMonitoring ? "on" : "off")
                 .arg(session.settings.temperatureMonitoring ? "on" : "off")
-                .arg(session.settings.storageMonitoring ? "on" : "off")
+                .arg(session.settings.storageMonitoring ? "on" : "off"),
+            QString("- Power monitoring / Waveshare UPS HAT (B) telemetry: %1 / %2")
+                .arg(session.settings.powerMonitoring ? "on" : "off",
+                    session.settings.powerMonitoring && session.settings.upsHatBMonitoring ? "on" : "off")
         };
         if (!reason.isEmpty()) report << QString("- Interruption reason: %1").arg(reason);
         if (!session.rgb.error.empty()) report << "- RGB error: " + QString::fromStdString(session.rgb.error);
@@ -781,7 +807,7 @@ private:
             report << "" << "| Metric | Samples | Minimum | Mean | Maximum |"
                 << "| --- | ---: | ---: | ---: | ---: |";
             for (qsizetype index = 1; index < columns.size(); ++index) {
-                if (columns.at(index) == "loss_count_status") continue;
+                if (columns.at(index) == "loss_count_status" || columns.at(index) == "pi_throttle_flags") continue;
                 const auto &value = aggregates.at(index);
                 const QString name = labels.value(columns.at(index), columns.at(index));
                 if (value.samples == 0) {
@@ -790,9 +816,9 @@ private:
                 else {
                     report << QString("| %1 | %2 | %3 | %4 | %5 |")
                         .arg(name).arg(value.samples)
-                        .arg(value.minimum, 0, 'f', 2)
-                        .arg(value.sum / value.samples, 0, 'f', 2)
-                        .arg(value.maximum, 0, 'f', 2);
+                        .arg(value.minimum, 0, 'f', columns.at(index) == "pi_supply_voltage_v" ? 3 : 2)
+                        .arg(value.sum / value.samples, 0, 'f', columns.at(index) == "pi_supply_voltage_v" ? 3 : 2)
+                        .arg(value.maximum, 0, 'f', columns.at(index) == "pi_supply_voltage_v" ? 3 : 2);
                 }
             }
         }
@@ -834,6 +860,8 @@ private:
             << "Lag episodes count crossings above 50 ms; one-second latest-lag samples may miss a short spike, so compare them with the interval maximum. Device write latency and in-flight I/O include other processes."
             << "When RGB is recorded, frame IDs expose detected gaps; a zero count does not prove no sensor or transport loss."
             << "For paired recording, exposure edges are in the DVXplorer clock. Falling marks start and rising marks end if Daheng Line2 is wired active-low. The separate RGB camera ticks are not clock-synchronized; compare complete exposure windows with RGB frames and allow for partial windows at recording boundaries. An edge count alone does not prove each frame is matched. UltraShort pulses can be distorted or missed by the Daheng GPIO output and DVXplorer input."
+            << "The USB/fan current limit is the boot firmware setting, not measured current. Power readings are sampled by a background worker; the age column identifies the age of a cached reading. The lowest sampled voltage is not a transient minimum. Since-boot flags can predate the recording. USB device removals include all USB devices (not interfaces) while the monitor runs; a blank means the event feed was unavailable or incomplete. A removal alone does not establish a power fault."
+            << "UPS telemetry is specific to Waveshare UPS HAT (B). Battery current and power are measured on the battery side, not at the Pi 5 V input or individual USB ports. Voltage-based battery percentage is a rough estimate under load. Missing/saturated measurements remain blank."
             << "Read the monitoring CSV for individual samples and the adjacent JSON for machine-readable session metadata."
             << "";
 
@@ -865,6 +893,7 @@ private:
             std::optional<Session> session;
             std::optional<std::ofstream> monitorLog;
             std::optional<std::ofstream> exposureLog;
+            std::unique_ptr<PowerMonitor> powerMonitor;
             try {
                 std::unique_ptr<dv::io::camera::DVXplorer> camera;
                 int eventWidth = 0, eventHeight = 0;
@@ -944,7 +973,7 @@ private:
                 auto sampleMonitor = [&](const std::chrono::steady_clock::time_point now,
                                          const bool finalSample = false) {
                     if (!current.performanceMonitoring && !current.temperatureMonitoring
-                        && !current.storageMonitoring) {
+                        && !current.storageMonitoring && !current.powerMonitoring) {
                         return;
                     }
                     const double elapsed = std::chrono::duration<double>(now - lastMonitoring).count();
@@ -952,6 +981,14 @@ private:
                         return;
                     }
                     const bool shortFinalSample = finalSample && elapsed < 0.5;
+                    const auto power = powerMonitor ? powerMonitor->snapshot() : PowerSample{};
+                    const auto flag = [&](unsigned bit) -> std::optional<double> {
+                        if (!power.flags) return std::nullopt;
+                        return (*power.flags & (1u << bit)) ? 1.0 : 0.0;
+                    };
+                    const auto powerAge = power.sampledAt == std::chrono::steady_clock::time_point{}
+                        ? std::optional<double>{} : std::optional<double>(std::max(0.0,
+                            std::chrono::duration<double, std::milli>(now - power.sampledAt).count()));
                     std::optional<double> processCpu, recorderThreadCpu, systemCpu, rssMiB, writeMiBs, frequencyMHz;
                     std::optional<double> fileMiBs, dirtyMiB, writebackMiB, ioPressure;
                     std::optional<double> deviceWriteMiBs, deviceBusyPercent, deviceWriteLatencyMs, deviceInFlight;
@@ -1073,6 +1110,18 @@ private:
                             ? QString("Temperature %1 C").arg(QString::number(*temperatureC, 'f', 1))
                             : "Temperature unavailable");
                     }
+                    if (session && current.powerMonitoring) {
+                        summary << QString("Supply: %1 V | Undervoltage: %2 | Throttled: %3 | USB removals: %4")
+                            .arg(power.voltage ? QString::number(*power.voltage, 'f', 3) : "n/a",
+                                power.flags ? ((*power.flags & 1u) ? "YES" : "no") : "n/a",
+                                power.flags ? ((*power.flags & 4u) ? "YES" : "no") : "n/a",
+                                power.usbRemovals ? groupedCount(*power.usbRemovals) : "n/a");
+                        if (current.upsHatBMonitoring)
+                            summary << QString("UPS: %1 V | %2 A | %3% (estimate)")
+                                .arg(power.batteryVoltage ? QString::number(*power.batteryVoltage, 'f', 2) : "n/a",
+                                    power.batteryCurrent ? QString::number(*power.batteryCurrent, 'f', 2) : "n/a",
+                                    power.batteryLevel ? QString::number(*power.batteryLevel, 'f', 0) : "n/a");
+                    }
                     if (current.storageMonitoring) {
                         summary << QString("AEDAT file growth: %1 MiB/s | SD/SSD writes: %2 MiB/s | device busy: %3%")
                             .arg(fileMiBs ? QString::number(*fileMiBs, 'f', 1) : "n/a")
@@ -1142,7 +1191,21 @@ private:
                             << (session->settings.recordRgb ? std::to_string(rgbNow.incompleteFrames) : "") << ','
                             << (session->settings.recordRgb ? std::to_string(rgbNow.queueOverflows) : "") << ','
                             << (session->settings.recordRgb ? std::to_string(rgbNow.queueDepth) : "") << ','
-                            << (session->settings.recordRgb ? std::to_string(rgbNow.maxQueueDepth) : "") << '\n'
+                            << (session->settings.recordRgb ? std::to_string(rgbNow.maxQueueDepth) : "") << ','
+                            << csvNumber(power.voltage, 3) << ','
+                            << csvNumber(power.usbFanLimitMa) << ','
+                            << (power.voltage ? (*power.voltage < 4.8 ? "1" : "0") : "") << ','
+                            << csvNumber(flag(0)) << ','
+                            << csvNumber(flag(16)) << ','
+                            << csvNumber(flag(2)) << ','
+                            << csvNumber(flag(18)) << ','
+                            << (power.usbRemovals ? std::to_string(*power.usbRemovals) : "") << ','
+                            << (power.flags ? std::to_string(*power.flags) : "") << ','
+                            << csvNumber(power.batteryVoltage) << ','
+                            << csvNumber(power.batteryCurrent) << ','
+                            << csvNumber(power.batteryPower) << ','
+                            << csvNumber(power.batteryLevel) << ','
+                            << csvNumber(powerAge) << '\n'
                             << std::flush;
                         if (!monitorLog->good()) {
                             session->monitorError = "Monitoring CSV write failed";
@@ -1222,7 +1285,9 @@ private:
                             std::chrono::steady_clock::now() - beforeFinalize).count();
                     }
                     session->endUtc = utcNow();
+                    if (powerMonitor) powerMonitor->stop();
                     sampleMonitor(std::chrono::steady_clock::now(), true);
+                    powerMonitor.reset();
                     monitorLog.reset();
                     try {
                         saveReport(*session, outcome, detail);
@@ -1387,7 +1452,8 @@ private:
                             blockStatsFile.clear();
                             previousBlockStats.reset();
                             emit monitoring(current.performanceMonitoring || current.temperatureMonitoring
-                                || current.storageMonitoring ? "Monitoring enabled" : "Monitoring off");
+                                || current.storageMonitoring || current.powerMonitoring
+                                ? "Monitoring enabled" : "Monitoring off");
                             if (!current.recordEvents)
                                 emit cameraStatus("Ready: RGB recording (DVXplorer not required)", true);
                             if (!current.recordRgb) emit rgbCameraStatus("RGB recording disabled");
@@ -1435,6 +1501,15 @@ private:
                             session->cameraName = current.recordEvents
                                 ? QString::fromStdString(camera->getCameraName()) : QString{};
                             session->startUtc = utcNow();
+                            if (current.powerMonitoring) {
+                                try {
+                                    powerMonitor = std::make_unique<PowerMonitor>(current.upsHatBMonitoring,
+                                        sessionDirectory.filename().string());
+                                }
+                                catch (const std::exception &e) {
+                                    std::clog << "Cannot start power monitor: " << e.what() << std::endl;
+                                }
+                            }
                             if (current.recordEvents) session->dvUsbLink = dvxplorerUsbLink(camera->getCameraName());
                             if (current.recordRgb) {
                                 rgb = std::make_unique<RgbRecorder>(sessionDirectory, current.rgbSerial.toStdString(),
@@ -1458,7 +1533,7 @@ private:
                             session->reportFile = sessionDirectory / "report.md";
                             session->storageDeviceName = storageDevice(directory);
                             if (current.performanceMonitoring || current.temperatureMonitoring
-                                || current.storageMonitoring) {
+                                || current.storageMonitoring || current.powerMonitoring) {
                                 session->monitorFile = sessionDirectory / "monitor.csv";
                                 if (current.storageMonitoring) {
                                     const auto device = blockDeviceSysfsPath(directory);
@@ -1485,7 +1560,21 @@ private:
                                         "lost_events_total,lost_events_per_s,"
                                         "loss_count_status,rgb_frames_total,rgb_frame_rate_hz,rgb_raw_mib_s,"
                                         "rgb_missing_frame_ids,rgb_incomplete_frames,rgb_queue_overflows,"
-                                        "rgb_queue_depth,rgb_max_queue_depth\n" << std::flush;
+                                        "rgb_queue_depth,rgb_max_queue_depth,"
+                                         "pi_supply_voltage_v,"
+                                         "usb_fan_limit_ma,"
+                                         "pi_supply_below_4_8v,"
+                                         "pi_undervoltage_active,"
+                                         "pi_undervoltage_since_boot,"
+                                         "pi_throttling_active,"
+                                         "pi_throttling_since_boot,"
+                                         "usb_device_removals_total,"
+                                         "pi_throttle_flags,"
+                                         "ups_battery_voltage_v,"
+                                         "ups_battery_current_a,"
+                                         "ups_battery_power_w,"
+                                         "ups_battery_level_est_pct,"
+                                         "power_sample_age_ms\n" << std::flush;
                                     if (!monitorLog->good()) {
                                         session->monitorError = "Cannot write monitoring CSV header";
                                         monitorLog.reset();
@@ -1527,6 +1616,7 @@ private:
                                 if (session) session->rgb = rgb->stop();
                                 rgb.reset();
                             }
+                            powerMonitor.reset();
                             monitorLog.reset();
                             exposureLog.reset();
                             writer.reset();
@@ -1739,7 +1829,9 @@ private:
                 catch (...) {
                     // The monitor lambda and its capture state live in this scope.
                     // Persist the failure interval before the outer handler drains RGB.
+                    if (powerMonitor) powerMonitor->stop();
                     if (session) sampleMonitor(std::chrono::steady_clock::now(), true);
+                    powerMonitor.reset();
                     throw;
                 }
             }
@@ -1878,6 +1970,9 @@ public:
         performance_ = new QCheckBox("Performance monitoring (CPU, memory, event rate, loop delays)", formContainer);
         temperature_ = new QCheckBox("Temperature monitoring", formContainer);
         storage_ = new QCheckBox("Storage monitoring (write rate, stalls, disk backlog)", formContainer);
+        power_ = new QCheckBox("Power monitoring (5 V, throttling, USB disconnections)", formContainer);
+        upsHatB_ = new QCheckBox("Waveshare UPS HAT (B) battery readings (I2C)", formContainer);
+        connect(power_, &QCheckBox::toggled, upsHatB_, &QCheckBox::setEnabled);
         rgbSerial_ = new QLineEdit(formContainer);
         rgbSerial_->setPlaceholderText("Auto-select MER2-302-56U3C");
         manualExposure_ = new QCheckBox("Set fixed RGB exposure", formContainer);
@@ -1900,6 +1995,8 @@ public:
         form->addRow(performance_);
         form->addRow(temperature_);
         form->addRow(storage_);
+        form->addRow(power_);
+        form->addRow(upsHatB_);
         auto *note = new QLabel("ON/OFF contrast changes camera sensitivity. The preview interval affects only the screen. "
             "Select at least one recording source. RGB frames are saved as uncompressed BayerRG8 with a frame index. "
             "Only the selected camera image is displayed; Daheng still acquires while idle when RGB is enabled, "
@@ -2127,7 +2224,7 @@ private:
             performance_->isChecked(), temperature_->isChecked(), storage_->isChecked(),
             rgbSerial_->text().trimmed(), recordEvents_->isChecked(), recordRgb_->isChecked(),
             manualExposure_->isChecked(), ultraShort_->isChecked(), exposureUs_->value(),
-            frameRateLimit_->value()};
+            frameRateLimit_->value(), power_->isChecked(), upsHatB_->isChecked()};
     }
 
     void loadSettings(const Settings &settings) {
@@ -2138,6 +2235,9 @@ private:
         performance_->setChecked(settings.performanceMonitoring);
         temperature_->setChecked(settings.temperatureMonitoring);
         storage_->setChecked(settings.storageMonitoring);
+        power_->setChecked(settings.powerMonitoring);
+        upsHatB_->setChecked(settings.upsHatBMonitoring);
+        upsHatB_->setEnabled(settings.powerMonitoring);
         rgbSerial_->setText(settings.rgbSerial);
         recordEvents_->setChecked(settings.recordEvents);
         recordRgb_->setChecked(settings.recordRgb);
@@ -2195,6 +2295,8 @@ private:
     QCheckBox *performance_ = nullptr;
     QCheckBox *temperature_ = nullptr;
     QCheckBox *storage_ = nullptr;
+    QCheckBox *power_ = nullptr;
+    QCheckBox *upsHatB_ = nullptr;
     QCheckBox *recordEvents_ = nullptr;
     QCheckBox *recordRgb_ = nullptr;
     QLineEdit *rgbSerial_ = nullptr;
@@ -2325,7 +2427,7 @@ int main(int argc, char **argv) {
         [&](bool isRecording, const QString &message) {
             recording = isRecording;
             if (isRecording) started = true;
-            if (autostart || stopping) logHeadless(message);
+            logHeadless(message);
             if (!isRecording && (autostart || stopping)) {
                 application.exit(message.startsWith("Saved ") ? 0 : 1);
             }
