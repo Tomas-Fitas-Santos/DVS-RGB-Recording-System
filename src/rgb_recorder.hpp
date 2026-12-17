@@ -1,6 +1,9 @@
 #pragma once
 
+#include "rgb_image_controls.hpp"
+
 #include <atomic>
+#include <optional>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -21,6 +24,15 @@ struct RgbCaptureOptions {
     bool ultraShortExposure = false;
     int exposureUs = 1000;
     int frameRateLimitFps = 0; // 0 disables acquisition frame-rate limiting.
+    bool autoExposure = false;
+    int autoExposureMaxUs = 2000;
+    int gainMode = 0; // 0: camera unchanged, 1: fixed, 2: automatic.
+    double gainDb = 6.0;
+    double autoGainMaxDb = 12.0;
+    double previewGamma = 2.2;
+    double previewRed = 1.0;
+    double previewBlue = 1.0;
+    bool brightnessMonitoring = true;
     bool operator==(const RgbCaptureOptions &) const = default;
 };
 
@@ -50,6 +62,9 @@ public:
         uint64_t bytes = 0;
         double appliedExposureUs = 0;
         double appliedFrameRateFps = 0;
+        std::optional<double> appliedGainDb, lastGainDb, lastExposureUs;
+        std::optional<double> minGainDb, maxGainDb, minExposureUs, maxExposureUs;
+        RgbBrightness brightness, latestBrightness;
         std::string error;
     };
 
@@ -79,6 +94,7 @@ private:
     void writeLoop() noexcept;
     void fail(std::string message);
     void closeDevice() noexcept;
+    void sampleImageSettings();
 
     std::filesystem::path rawPath_;
     std::filesystem::path indexPath_;

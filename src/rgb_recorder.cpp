@@ -50,7 +50,10 @@ std::string deviceText(const unsigned char (&text)[GX_INFO_LENGTH_64_BYTE]) {
     return {reinterpret_cast<const char *>(text), length};
 }
 
-RgbRecorder::Preview thumbnailBayerRG8(const char *bayer, uint32_t width, uint32_t height) {
+// Preview correction is never applied to the frame buffer passed to the writer.
+RgbRecorder::Preview thumbnailBayerRG8(const char *bayer, uint32_t width, uint32_t height,
+    const std::array<uint8_t, 256> &red, const std::array<uint8_t, 256> &green,
+    const std::array<uint8_t, 256> &blue) {
     RgbRecorder::Preview preview;
     preview.width = std::min<uint32_t>(640, width / 2);
     preview.height = std::min<uint32_t>(480, height / 2);
@@ -63,10 +66,10 @@ RgbRecorder::Preview thumbnailBayerRG8(const char *bayer, uint32_t width, uint32
             const uint32_t sourceX = (x * (width / 2) / preview.width) * 2;
             const size_t source = size_t(sourceY) * width + sourceX;
             const size_t dest = (size_t(y) * preview.width + x) * 3;
-            preview.rgb[dest] = pixels[source];
-            preview.rgb[dest + 1] = static_cast<uint8_t>((unsigned(pixels[source + 1])
-                + unsigned(pixels[source + width])) / 2);
-            preview.rgb[dest + 2] = pixels[source + width + 1];
+            preview.rgb[dest] = red[pixels[source]];
+            preview.rgb[dest + 1] = green[(unsigned(pixels[source + 1])
+                + unsigned(pixels[source + width])) / 2];
+            preview.rgb[dest + 2] = blue[pixels[source + width + 1]];
         }
     }
     return preview;
@@ -97,6 +100,25 @@ void RgbRecorder::closeDevice() noexcept {
         GXCloseLib();
         libraryOpen_ = false;
     }
+}
+
+// Only call from the camera-owning thread, before capture starts or during capture.
+void RgbRecorder::sampleImageSettings() {
+    GX_FLOAT_VALUE value{};
+    std::optional<double> exposure, gain;
+    if (GXGetFloatValue(device_, "ExposureTime", &value) == GX_STATUS_SUCCESS)
+        exposure = value.dCurValue;
+    if (GXGetFloatValue(device_, "Gain", &value) == GX_STATUS_SUCCESS)
+        gain = value.dCurValue;
+    std::lock_guard lock(mutex_);
+    const auto update = [](auto &last, auto &minimum, auto &maximum, auto sample) {
+        last = sample;
+        if (!sample) return;
+        minimum = minimum ? std::min(*minimum, *sample) : *sample;
+        maximum = maximum ? std::max(*maximum, *sample) : *sample;
+    };
+    update(summary_.lastExposureUs, summary_.minExposureUs, summary_.maxExposureUs, exposure);
+    update(summary_.lastGainDb, summary_.minGainDb, summary_.maxGainDb, gain);
 }
 
 void RgbRecorder::start() {
@@ -169,6 +191,30 @@ void RgbRecorder::start() {
             }
             check(GXSetFloatValue(device_, "ExposureTime", options_.exposureUs), "ExposureTime");
         }
+        else if (options_.autoExposure) {
+            check(GXSetEnumValueByString(device_, "ExposureAuto", "Off"), "ExposureAuto Off");
+            check(GXSetEnumValueByString(device_, "ExposureTimeMode", "Standard"), "ExposureTimeMode Standard");
+            GX_FLOAT_VALUE range{};
+            check(GXGetFloatValue(device_, "AutoExposureTimeMin", &range), "AutoExposureTimeMin range");
+            check(GXSetFloatValue(device_, "AutoExposureTimeMin", range.dMin), "AutoExposureTimeMin");
+            check(GXSetFloatValue(device_, "AutoExposureTimeMax", options_.autoExposureMaxUs), "AutoExposureTimeMax");
+            check(GXSetEnumValueByString(device_, "ExposureAuto", "Continuous"), "ExposureAuto Continuous");
+        }
+        if (options_.gainMode != 0) {
+            check(GXSetEnumValueByString(device_, "GainAuto", "Off"), "GainAuto Off");
+            // Some models expose a gain selector; this camera also has a scalar Gain node.
+            (void) GXSetEnumValueByString(device_, "GainSelector", "All");
+            if (options_.gainMode == 1) {
+                check(GXSetFloatValue(device_, "Gain", options_.gainDb), "Gain");
+            }
+            else {
+                GX_FLOAT_VALUE range{};
+                check(GXGetFloatValue(device_, "AutoGainMin", &range), "AutoGainMin range");
+                check(GXSetFloatValue(device_, "AutoGainMin", range.dMin), "AutoGainMin");
+                check(GXSetFloatValue(device_, "AutoGainMax", options_.autoGainMaxDb), "AutoGainMax");
+                check(GXSetEnumValueByString(device_, "GainAuto", "Continuous"), "GainAuto Continuous");
+            }
+        }
         if (options_.frameRateLimitFps > 0) {
             GX_FLOAT_VALUE range{};
             check(GXSetEnumValueByString(device_, "AcquisitionFrameRateMode", "On"),
@@ -185,10 +231,11 @@ void RgbRecorder::start() {
                 "AcquisitionFrameRateMode Off");
         }
         GX_FLOAT_VALUE applied{};
-        if (GXGetFloatValue(device_, "ExposureTime", &applied) == GX_STATUS_SUCCESS)
-            summary_.appliedExposureUs = applied.dCurValue;
         if (GXGetFloatValue(device_, "CurrentAcquisitionFrameRate", &applied) == GX_STATUS_SUCCESS)
             summary_.appliedFrameRateFps = applied.dCurValue;
+        sampleImageSettings();
+        summary_.appliedGainDb = summary_.lastGainDb;
+        summary_.appliedExposureUs = summary_.lastExposureUs.value_or(0.0);
         GX_INT_VALUE width{}, height{}, payload{};
         check(GXGetIntValue(device_, "Width", &width), "Width");
         check(GXGetIntValue(device_, "Height", &height), "Height");
@@ -236,6 +283,10 @@ void RgbRecorder::captureLoop() noexcept {
         uint64_t previousId = 0;
         bool havePreviousId = false;
         auto lastPreview = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+        auto lastDiagnostics = lastPreview - std::chrono::seconds(1);
+        const auto red = rgbPreviewLut(options_.previewGamma, options_.previewRed);
+        const auto green = rgbPreviewLut(options_.previewGamma, 1.0);
+        const auto blue = rgbPreviewLut(options_.previewGamma, options_.previewBlue);
         while (!stopping_) {
             GX_FRAME_DATA frame{};
             frame.pImgBuf = buffer.data();
@@ -287,9 +338,21 @@ void RgbRecorder::captureLoop() noexcept {
                 ready_.notify_one();
             }
             const auto now = std::chrono::steady_clock::now();
+            if (now - lastDiagnostics >= std::chrono::seconds(1)) {
+                if (options_.brightnessMonitoring) {
+                    RgbBrightness measurement;
+                    measurement.add(reinterpret_cast<const uint8_t *>(buffer.data()), summary_.width, summary_.height);
+                    std::lock_guard lock(mutex_);
+                    summary_.brightness.merge(measurement);
+                    summary_.latestBrightness = measurement;
+                }
+                // Camera readbacks are sparse, including when preview is disabled.
+                if (previewOnly_ || previewAllowed) sampleImageSettings();
+                lastDiagnostics = now;
+            }
             if (previewAllowed && previewEnabled_.load(std::memory_order_relaxed) && previewCallback_
                 && now - lastPreview >= std::chrono::milliseconds(100)) {
-                previewCallback_(thumbnailBayerRG8(buffer.data(), summary_.width, summary_.height));
+                previewCallback_(thumbnailBayerRG8(buffer.data(), summary_.width, summary_.height, red, green, blue));
                 lastPreview = now;
             }
         }

@@ -7,6 +7,9 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QJsonArray>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -84,11 +87,23 @@ struct Settings {
     int rgbFrameRateLimitFps = 0;
     bool powerMonitoring = true;
     bool upsHatBMonitoring = false;
+    bool rgbAutoExposure = false;
+    int rgbAutoExposureMaxUs = 2000;
+    int rgbGainMode = 0;
+    double rgbGainDb = 6.0;
+    double rgbAutoGainMaxDb = 12.0;
+    double rgbPreviewGamma = 2.2;
+    double rgbPreviewRed = 1.0;
+    double rgbPreviewBlue = 1.0;
+    bool rgbBrightnessMonitoring = true;
 };
 
 RgbCaptureOptions rgbOptions(const Settings &settings) {
     return {settings.rgbManualExposure, settings.rgbUltraShortExposure,
-        settings.rgbExposureUs, settings.rgbFrameRateLimitFps};
+        settings.rgbExposureUs, settings.rgbFrameRateLimitFps, settings.rgbAutoExposure,
+        settings.rgbAutoExposureMaxUs, settings.rgbGainMode, settings.rgbGainDb,
+        settings.rgbAutoGainMaxDb, settings.rgbPreviewGamma, settings.rgbPreviewRed,
+        settings.rgbPreviewBlue, settings.rgbBrightnessMonitoring};
 }
 
 Settings loadSavedSettings() {
@@ -113,6 +128,15 @@ Settings loadSavedSettings() {
     settings.rgbFrameRateLimitFps = std::clamp(saved.value("rgbFrameRateLimitFps", 0).toInt(), 0, 56);
     settings.powerMonitoring = saved.value("powerMonitoring", true).toBool();
     settings.upsHatBMonitoring = saved.value("upsHatBMonitoring", false).toBool();
+    settings.rgbAutoExposure = !settings.rgbManualExposure && saved.value("rgbAutoExposure", false).toBool();
+    settings.rgbAutoExposureMaxUs = std::clamp(saved.value("rgbAutoExposureMaxUs", 2000).toInt(), 20, 1'000'000);
+    settings.rgbGainMode = std::clamp(saved.value("rgbGainMode", 0).toInt(), 0, 2);
+    settings.rgbGainDb = std::clamp(saved.value("rgbGainDb", 6.0).toDouble(), 0.0, 24.0);
+    settings.rgbAutoGainMaxDb = std::clamp(saved.value("rgbAutoGainMaxDb", 12.0).toDouble(), 0.0, 24.0);
+    settings.rgbPreviewGamma = std::clamp(saved.value("rgbPreviewGamma", 2.2).toDouble(), 1.0, 3.0);
+    settings.rgbPreviewRed = std::clamp(saved.value("rgbPreviewRed", 1.0).toDouble(), 0.25, 4.0);
+    settings.rgbPreviewBlue = std::clamp(saved.value("rgbPreviewBlue", 1.0).toDouble(), 0.25, 4.0);
+    settings.rgbBrightnessMonitoring = saved.value("rgbBrightnessMonitoring", true).toBool();
     if (!settings.recordEvents && !settings.recordRgb) settings.recordEvents = true;
     return settings;
 }
@@ -135,6 +159,15 @@ void saveSettings(const Settings &settings) {
     saved.setValue("rgbFrameRateLimitFps", settings.rgbFrameRateLimitFps);
     saved.setValue("powerMonitoring", settings.powerMonitoring);
     saved.setValue("upsHatBMonitoring", settings.upsHatBMonitoring);
+    saved.setValue("rgbAutoExposure", settings.rgbAutoExposure);
+    saved.setValue("rgbAutoExposureMaxUs", settings.rgbAutoExposureMaxUs);
+    saved.setValue("rgbGainMode", settings.rgbGainMode);
+    saved.setValue("rgbGainDb", settings.rgbGainDb);
+    saved.setValue("rgbAutoGainMaxDb", settings.rgbAutoGainMaxDb);
+    saved.setValue("rgbPreviewGamma", settings.rgbPreviewGamma);
+    saved.setValue("rgbPreviewRed", settings.rgbPreviewRed);
+    saved.setValue("rgbPreviewBlue", settings.rgbPreviewBlue);
+    saved.setValue("rgbBrightnessMonitoring", settings.rgbBrightnessMonitoring);
 }
 
 fs::path nativePath(const QString &path) {
@@ -387,6 +420,7 @@ signals:
     void rgbStatistics(quint64 frames, quint64 missing, quint64 incomplete);
     void rgbCameraStatus(const QString &message);
     void idleTriggerEdges(quint64 falling, quint64 rising);
+    void rgbImageStatus(const QString &message);
 
 private:
     void publishRgbPreview(RgbRecorder::Preview frame) {
@@ -453,7 +487,28 @@ private:
         ExposureSync exposureSync;
     };
 
+    static QString rgbImageText(const RgbRecorder::Summary &rgb) {
+        const auto text = [](const std::optional<double> &value) {
+            return value ? QString::number(*value, 'f', 1) : QString("unavailable");
+        };
+        QString result = QString("RGB exposure: %1 us | Gain: %2 dB")
+            .arg(text(rgb.lastExposureUs), text(rgb.lastGainDb));
+        const auto &b = rgb.latestBrightness;
+        if (b.samples) result += QString(" | Raw mean: %1/255 | Dark: %2% | Bright: %3%")
+            .arg(double(b.sum) / b.samples, 0, 'f', 1)
+            .arg(100.0 * b.dark / b.samples, 0, 'f', 1)
+            .arg(100.0 * b.bright / b.samples, 0, 'f', 1);
+        return result;
+    }
+
     static void saveMetadata(const Session &session, const QString &state, const QString &error = {}) {
+        const auto optionalRgb = [&](const std::optional<double> &v) {
+            return session.settings.recordRgb && v ? QJsonValue(*v) : QJsonValue();
+        };
+        QJsonArray histogram;
+        const auto &brightness = session.rgb.brightness;
+        if (brightness.samples) for (auto count : brightness.histogram)
+            histogram.append(QJsonValue(static_cast<qint64>(count)));
         QJsonObject json{
             {"format", session.settings.recordEvents
                 ? (session.settings.recordRgb ? "AEDAT4+RGB_RAW" : "AEDAT4") : "RGB_RAW"},
@@ -471,11 +526,33 @@ private:
             {"rgb_ultra_short_exposure", session.settings.rgbUltraShortExposure},
             {"rgb_exposure_us_requested", session.settings.rgbManualExposure
                 ? QJsonValue(session.settings.rgbExposureUs) : QJsonValue()},
-            {"rgb_exposure_us_camera_reported", session.settings.recordRgb
+            {"rgb_exposure_us_camera_reported", session.settings.recordRgb && session.rgb.appliedExposureUs > 0
                 ? QJsonValue(session.rgb.appliedExposureUs) : QJsonValue()},
             {"rgb_frame_rate_fps_camera_reported", session.settings.recordRgb
                 ? QJsonValue(session.rgb.appliedFrameRateFps) : QJsonValue()},
             {"rgb_frame_rate_limit_fps", session.settings.rgbFrameRateLimitFps},
+            {"rgb_auto_exposure", session.settings.rgbAutoExposure},
+            {"rgb_auto_exposure_max_us", session.settings.rgbAutoExposureMaxUs},
+            {"rgb_gain_mode", session.settings.rgbGainMode == 1 ? "fixed" : session.settings.rgbGainMode == 2 ? "auto" : "camera unchanged"},
+            {"rgb_gain_db_requested", session.settings.rgbGainMode == 1 ? QJsonValue(session.settings.rgbGainDb) : QJsonValue()},
+            {"rgb_auto_gain_max_db", session.settings.rgbAutoGainMaxDb},
+            {"rgb_gain_db_at_start", optionalRgb(session.rgb.appliedGainDb)},
+            {"rgb_gain_db_sampled_min", optionalRgb(session.rgb.minGainDb)},
+            {"rgb_gain_db_sampled_max", optionalRgb(session.rgb.maxGainDb)},
+            {"rgb_gain_db_last", optionalRgb(session.rgb.lastGainDb)},
+            {"rgb_exposure_us_sampled_min", optionalRgb(session.rgb.minExposureUs)},
+            {"rgb_exposure_us_sampled_max", optionalRgb(session.rgb.maxExposureUs)},
+            {"rgb_exposure_us_last", optionalRgb(session.rgb.lastExposureUs)},
+            {"rgb_preview_gamma", session.settings.rgbPreviewGamma},
+            {"rgb_preview_red_multiplier", session.settings.rgbPreviewRed},
+            {"rgb_preview_blue_multiplier", session.settings.rgbPreviewBlue},
+            {"rgb_brightness_monitoring", session.settings.rgbBrightnessMonitoring},
+            {"rgb_brightness_sampled_frames", static_cast<qint64>(brightness.frames)},
+            {"rgb_brightness_samples", static_cast<qint64>(brightness.samples)},
+            {"rgb_raw_mean", brightness.samples ? QJsonValue(double(brightness.sum) / brightness.samples) : QJsonValue()},
+            {"rgb_raw_dark_percent_le_5", brightness.samples ? QJsonValue(100.0 * brightness.dark / brightness.samples) : QJsonValue()},
+            {"rgb_raw_bright_percent_ge_250", brightness.samples ? QJsonValue(100.0 * brightness.bright / brightness.samples) : QJsonValue()},
+            {"rgb_raw_histogram_16_bins", histogram},
             {"preview_interval_ms", session.settings.previewIntervalMs},
             {"performance_monitoring", session.settings.performanceMonitoring},
             {"temperature_monitoring", session.settings.temperatureMonitoring},
@@ -617,7 +694,12 @@ private:
             {"ups_battery_current_a", "UPS battery current (A, negative = discharge)"},
             {"ups_battery_power_w", "UPS battery power (W, negative = discharge)"},
             {"ups_battery_level_est_pct", "UPS battery level, voltage estimate (%)"},
-            {"power_sample_age_ms", "Age of latest power sample (ms)"}
+            {"power_sample_age_ms", "Age of latest power sample (ms)"},
+            {"rgb_exposure_us_latest", "Latest camera-reported RGB exposure (us)"},
+            {"rgb_gain_db_latest", "Latest camera-reported RGB gain (dB)"},
+            {"rgb_raw_mean_latest", "Latest sampled raw Bayer mean (0–255)"},
+            {"rgb_raw_dark_pct_latest", "Latest sampled near-black Bayer pixels (%)"},
+            {"rgb_raw_bright_pct_latest", "Latest sampled near-white Bayer pixels (%)"}
         };
 
         QStringList columns;
@@ -692,10 +774,11 @@ private:
                 ? groupedCount(session.rgb.frames) : "not recorded"),
             QString("- RGB exposure mode / requested time: %1 / %2").arg(
                 !session.settings.recordRgb ? "not recorded" : !session.settings.rgbManualExposure
-                    ? "camera default" : session.settings.rgbUltraShortExposure ? "UltraShort" : "Standard",
-                !session.settings.recordRgb || !session.settings.rgbManualExposure ? "camera default"
-                    : QString::number(session.settings.rgbExposureUs) + " us"),
-            QString("- RGB exposure time reported by camera: %1 us")
+                    ? (session.settings.rgbAutoExposure ? "automatic (Standard)" : "camera unchanged") : session.settings.rgbUltraShortExposure ? "UltraShort" : "Standard",
+                !session.settings.recordRgb ? "not recorded" : session.settings.rgbAutoExposure
+                    ? QString("max %1 us").arg(session.settings.rgbAutoExposureMaxUs)
+                    : !session.settings.rgbManualExposure ? "camera unchanged" : QString::number(session.settings.rgbExposureUs) + " us"),
+            QString("- RGB exposure time reported by camera: %1 us (at start)")
                 .arg(session.settings.recordRgb && session.rgb.appliedExposureUs > 0
                     ? QString::number(session.rgb.appliedExposureUs, 'f', 2) : "unavailable"),
             QString("- RGB frame-rate limit: %1").arg(session.settings.recordRgb
@@ -767,6 +850,34 @@ private:
         if (!reason.isEmpty()) report << QString("- Interruption reason: %1").arg(reason);
         if (!session.rgb.error.empty()) report << "- RGB error: " + QString::fromStdString(session.rgb.error);
         if (!session.monitorError.isEmpty()) report << "- Monitoring error: " + session.monitorError;
+        if (session.settings.recordRgb) {
+            const auto num = [](const std::optional<double> &v) {
+                return v ? QString::number(*v, 'f', 2) : QString("unavailable");
+            };
+            const auto &b = session.rgb.brightness;
+            report << "" << "## RGB imaging conditions" << ""
+                << QString("- Gain mode: %1").arg(session.settings.rgbGainMode == 1
+                    ? QString("fixed %1 dB").arg(session.settings.rgbGainDb)
+                    : session.settings.rgbGainMode == 2 ? QString("automatic, maximum %1 dB").arg(session.settings.rgbAutoGainMaxDb)
+                    : QString("camera unchanged"))
+                << QString("- Camera gain at start / sampled minimum / maximum / last (dB): %1 / %2 / %3 / %4")
+                    .arg(num(session.rgb.appliedGainDb), num(session.rgb.minGainDb), num(session.rgb.maxGainDb), num(session.rgb.lastGainDb))
+                << QString("- Camera exposure sampled minimum / maximum / last (us): %1 / %2 / %3")
+                    .arg(num(session.rgb.minExposureUs), num(session.rgb.maxExposureUs), num(session.rgb.lastExposureUs))
+                << QString("- Preview gamma / red multiplier / blue multiplier: %1 / %2 / %3 (display only)")
+                    .arg(session.settings.rgbPreviewGamma).arg(session.settings.rgbPreviewRed).arg(session.settings.rgbPreviewBlue)
+                << QString("- Raw brightness diagnostic frames: %1").arg(groupedCount(b.frames));
+            if (b.samples) {
+                report << QString("- Raw Bayer mean: %1 / 255").arg(double(b.sum) / b.samples, 0, 'f', 2)
+                    << QString("- Near-black samples (0–5): %1%").arg(100.0 * b.dark / b.samples, 0, 'f', 2)
+                    << QString("- Near-white samples (250–255): %1%").arg(100.0 * b.bright / b.samples, 0, 'f', 2)
+                    << "" << "| Raw value range | Sampled pixels |" << "| --- | ---: |";
+                for (std::size_t i = 0; i < b.histogram.size(); ++i)
+                    report << QString("| %1–%2 | %3 |").arg(static_cast<int>(i * 16)).arg(static_cast<int>(i * 16 + 15)).arg(groupedCount(b.histogram[i]));
+            }
+            else report << "- Raw brightness: unavailable (disabled or no valid frames).";
+            report << "" << "Brightness is sampled from uncorrected Bayer pixels approximately once per second; near-black and near-white fractions are indicators, not absolute exposure quality. Camera readbacks are sampled, not per-frame metadata. Gamma and white balance multipliers affect the preview only.";
+        }
         if (session.settings.recordEvents && session.settings.recordRgb) {
             const auto &sync = session.exposureSync;
             const bool invalidSequence = sync.repeatedStarts || sync.unmatchedEnds || sync.invalidDurations;
@@ -933,6 +1044,7 @@ private:
                 auto lastPreview = std::chrono::steady_clock::now();
                 auto lastStatistics = lastPreview;
                 auto lastIdleEdgeStatus = lastPreview;
+                auto lastImageStatus = lastPreview - 1s;
                 auto lastDiskCheck = lastPreview;
                 auto lastMonitoring = lastPreview;
                 auto sessionStart = lastPreview;
@@ -973,7 +1085,8 @@ private:
                 auto sampleMonitor = [&](const std::chrono::steady_clock::time_point now,
                                          const bool finalSample = false) {
                     if (!current.performanceMonitoring && !current.temperatureMonitoring
-                        && !current.storageMonitoring && !current.powerMonitoring) {
+                        && !current.storageMonitoring && !current.powerMonitoring
+                        && !(current.recordRgb && current.rgbBrightnessMonitoring)) {
                         return;
                     }
                     const double elapsed = std::chrono::duration<double>(now - lastMonitoring).count();
@@ -1155,6 +1268,7 @@ private:
                     }
                     emit monitoring(summary.join('\n'));
                     if (session && monitorLog) {
+                        const auto &b = rgbNow.latestBrightness;
                         *monitorLog << utcNow().toStdString() << ','
                             << std::chrono::duration<double>(now - sessionStart).count() << ','
                             << (session->settings.recordEvents ? std::to_string(session->events) : "") << ','
@@ -1205,7 +1319,12 @@ private:
                             << csvNumber(power.batteryCurrent) << ','
                             << csvNumber(power.batteryPower) << ','
                             << csvNumber(power.batteryLevel) << ','
-                            << csvNumber(powerAge) << '\n'
+                            << csvNumber(powerAge) << ','
+                            << csvNumber(rgbNow.lastExposureUs) << ','
+                            << csvNumber(rgbNow.lastGainDb) << ','
+                            << (b.samples ? csvNumber(double(b.sum) / b.samples) : "") << ','
+                            << (b.samples ? csvNumber(100.0 * b.dark / b.samples) : "") << ','
+                            << (b.samples ? csvNumber(100.0 * b.bright / b.samples) : "") << '\n'
                             << std::flush;
                         if (!monitorLog->good()) {
                             session->monitorError = "Monitoring CSV write failed";
@@ -1453,6 +1572,7 @@ private:
                             previousBlockStats.reset();
                             emit monitoring(current.performanceMonitoring || current.temperatureMonitoring
                                 || current.storageMonitoring || current.powerMonitoring
+                                || (current.recordRgb && current.rgbBrightnessMonitoring)
                                 ? "Monitoring enabled" : "Monitoring off");
                             if (!current.recordEvents)
                                 emit cameraStatus("Ready: RGB recording (DVXplorer not required)", true);
@@ -1533,7 +1653,8 @@ private:
                             session->reportFile = sessionDirectory / "report.md";
                             session->storageDeviceName = storageDevice(directory);
                             if (current.performanceMonitoring || current.temperatureMonitoring
-                                || current.storageMonitoring || current.powerMonitoring) {
+                                || current.storageMonitoring || current.powerMonitoring
+                                || (current.recordRgb && current.rgbBrightnessMonitoring)) {
                                 session->monitorFile = sessionDirectory / "monitor.csv";
                                 if (current.storageMonitoring) {
                                     const auto device = blockDeviceSysfsPath(directory);
@@ -1574,7 +1695,8 @@ private:
                                          "ups_battery_current_a,"
                                          "ups_battery_power_w,"
                                          "ups_battery_level_est_pct,"
-                                         "power_sample_age_ms\n" << std::flush;
+                                         "power_sample_age_ms,rgb_exposure_us_latest,rgb_gain_db_latest,"
+                                         "rgb_raw_mean_latest,rgb_raw_dark_pct_latest,rgb_raw_bright_pct_latest\n" << std::flush;
                                     if (!monitorLog->good()) {
                                         session->monitorError = "Cannot write monitoring CSV header";
                                         monitorLog.reset();
@@ -1803,6 +1925,12 @@ private:
                         }
                         lastPreview = now;
                     }
+                    if (previewEnabled_ && now - lastImageStatus >= 1s) {
+                        if (rgb) emit rgbImageStatus(rgbImageText(rgb->snapshot()));
+                        else if (rgbPreview) emit rgbImageStatus(rgbImageText(rgbPreview->snapshot()));
+                        else emit rgbImageStatus(current.recordRgb ? "RGB imaging: waiting for camera" : "RGB imaging: disabled");
+                        lastImageStatus = now;
+                    }
                     if (session && now - lastStatistics >= 500ms) {
                         emit statistics(session->events, session->triggers);
                         if (rgb) {
@@ -1926,6 +2054,9 @@ public:
         rgbStatus_ = new QLabel("Connecting to Daheng...", live);
         rgbStatus_->setWordWrap(true);
         liveLayout->addWidget(rgbStatus_);
+        rgbImageStatus_ = new QLabel("RGB imaging: waiting for camera", live);
+        rgbImageStatus_->setWordWrap(true);
+        liveLayout->addWidget(rgbImageStatus_);
         counts_ = new QLabel("Events: 0 | Triggers: 0", live);
         liveLayout->addWidget(counts_);
         idleEdges_ = new QLabel("Preview trigger edges (not saved): falling 0 | rising 0", live);
@@ -1975,10 +2106,21 @@ public:
         connect(power_, &QCheckBox::toggled, upsHatB_, &QCheckBox::setEnabled);
         rgbSerial_ = new QLineEdit(formContainer);
         rgbSerial_->setPlaceholderText("Auto-select MER2-302-56U3C");
-        manualExposure_ = new QCheckBox("Set fixed RGB exposure", formContainer);
+        exposureMode_ = new QComboBox(formContainer);
+        exposureMode_->addItems({"Camera unchanged", "Fixed", "Automatic (bounded)"});
         ultraShort_ = new QCheckBox("UltraShort RGB exposure (1–100 us)", formContainer);
         exposureUs_ = spin(1, 1'000'000, 1000, formContainer);
         exposureUs_->setSuffix(" us");
+        autoExposureMax_ = spin(20, 1'000'000, 2000, formContainer);
+        autoExposureMax_->setSuffix(" us");
+        gainMode_ = new QComboBox(formContainer);
+        gainMode_->addItems({"Camera unchanged", "Fixed", "Automatic (bounded)"});
+        gainDb_ = decimalSpin(0, 24, 6, 0.1, " dB", formContainer);
+        autoGainMax_ = decimalSpin(0, 24, 12, 0.1, " dB", formContainer);
+        previewGamma_ = decimalSpin(1, 3, 2.2, 0.1, "", formContainer);
+        previewRed_ = decimalSpin(0.25, 4, 1, 0.05, " x", formContainer);
+        previewBlue_ = decimalSpin(0.25, 4, 1, 0.05, " x", formContainer);
+        brightness_ = new QCheckBox("Sample raw RGB brightness (1 Hz)", formContainer);
         frameRateLimit_ = spin(0, 56, 0, formContainer);
         frameRateLimit_->setSpecialValueText("Off (camera maximum)");
         loadSettings(settings_);
@@ -1988,9 +2130,17 @@ public:
         form->addRow(recordEvents_);
         form->addRow(recordRgb_);
         form->addRow("RGB serial (optional)", rgbSerial_);
-        form->addRow(manualExposure_);
+        form->addRow("RGB exposure mode", exposureMode_);
         form->addRow(ultraShort_);
         form->addRow("RGB exposure", exposureUs_);
+        form->addRow("Auto exposure maximum", autoExposureMax_);
+        form->addRow("RGB gain mode", gainMode_);
+        form->addRow("Fixed gain", gainDb_);
+        form->addRow("Auto gain maximum", autoGainMax_);
+        form->addRow("Preview gamma", previewGamma_);
+        form->addRow("Preview white balance: red", previewRed_);
+        form->addRow("Preview white balance: blue", previewBlue_);
+        form->addRow(brightness_);
         form->addRow("RGB maximum frame rate", frameRateLimit_);
         form->addRow(performance_);
         form->addRow(temperature_);
@@ -2002,7 +2152,10 @@ public:
             "Only the selected camera image is displayed; Daheng still acquires while idle when RGB is enabled, "
             "so Line2 (pin 5) outputs ExposureActive and the DVXplorer counts input edges without recording. "
             "Monitoring samples once per second and saves a CSV beside the recording. "
-            "UltraShort requires strong lighting; camera settings are locked during recording.", formContainer);
+            "UltraShort requires strong lighting. Fixed exposure/gain are recommended for comparable recordings. "
+            "Automatic modes can vary during recording; set a short maximum exposure to control blur. "
+            "Gamma (1 = linear) and white balance multipliers change only the displayed image. "
+            "Camera settings are locked during recording.", formContainer);
         note->setWordWrap(true);
         form->addRow(note);
         scroll->setWidget(formContainer);
@@ -2017,9 +2170,14 @@ public:
         settingsLayout->addLayout(settingsButtons);
         pages_->addWidget(settingsPage);
 
-        connect(manualExposure_, &QCheckBox::toggled, this, [this](bool enabled) {
-            ultraShort_->setEnabled(enabled);
-            exposureUs_->setEnabled(enabled);
+        connect(exposureMode_, &QComboBox::currentIndexChanged, this, [this](int mode) {
+            ultraShort_->setEnabled(mode == 1);
+            exposureUs_->setEnabled(mode == 1);
+            autoExposureMax_->setEnabled(mode == 2);
+        });
+        connect(gainMode_, &QComboBox::currentIndexChanged, this, [this](int mode) {
+            gainDb_->setEnabled(mode == 1);
+            autoGainMax_->setEnabled(mode == 2);
         });
         connect(ultraShort_, &QCheckBox::toggled, this, [this](bool enabled) {
             exposureUs_->setRange(enabled ? 1 : 20, enabled ? 100 : 1'000'000);
@@ -2156,6 +2314,7 @@ public:
                 rgbCounts_->setText(QString("RGB: %1 frames | Missing IDs: %2 | Incomplete: %3")
                     .arg(groupedCount(frames), groupedCount(missing), groupedCount(incomplete)));
             });
+        connect(&recorder_, &Recorder::rgbImageStatus, rgbImageStatus_, &QLabel::setText);
         connect(&recorder_, &Recorder::monitoring, this, [this](const QString &message) {
             monitorStatus_->setText(message);
         });
@@ -2219,12 +2378,27 @@ private:
         return box;
     }
 
+    static QDoubleSpinBox *decimalSpin(double minimum, double maximum, double value,
+        double step, const QString &suffix, QWidget *parent) {
+        auto *box = new QDoubleSpinBox(parent);
+        box->setDecimals(2);
+        box->setRange(minimum, maximum);
+        box->setSingleStep(step);
+        box->setSuffix(suffix);
+        box->setValue(value);
+        box->setMinimumHeight(40);
+        return box;
+    }
+
     Settings readSettings() const {
         return {output_->text().trimmed(), on_->value(), off_->value(), interval_->value(),
             performance_->isChecked(), temperature_->isChecked(), storage_->isChecked(),
             rgbSerial_->text().trimmed(), recordEvents_->isChecked(), recordRgb_->isChecked(),
-            manualExposure_->isChecked(), ultraShort_->isChecked(), exposureUs_->value(),
-            frameRateLimit_->value(), power_->isChecked(), upsHatB_->isChecked()};
+            exposureMode_->currentIndex() == 1, exposureMode_->currentIndex() == 1 && ultraShort_->isChecked(), exposureUs_->value(),
+            frameRateLimit_->value(), power_->isChecked(), upsHatB_->isChecked(),
+            exposureMode_->currentIndex() == 2, autoExposureMax_->value(), gainMode_->currentIndex(),
+            gainDb_->value(), autoGainMax_->value(), previewGamma_->value(), previewRed_->value(),
+            previewBlue_->value(), brightness_->isChecked()};
     }
 
     void loadSettings(const Settings &settings) {
@@ -2241,7 +2415,7 @@ private:
         rgbSerial_->setText(settings.rgbSerial);
         recordEvents_->setChecked(settings.recordEvents);
         recordRgb_->setChecked(settings.recordRgb);
-        manualExposure_->setChecked(settings.rgbManualExposure);
+        exposureMode_->setCurrentIndex(settings.rgbManualExposure ? 1 : settings.rgbAutoExposure ? 2 : 0);
         ultraShort_->setChecked(settings.rgbUltraShortExposure);
         ultraShort_->setEnabled(settings.rgbManualExposure);
         exposureUs_->setEnabled(settings.rgbManualExposure);
@@ -2249,6 +2423,17 @@ private:
             settings.rgbUltraShortExposure ? 100 : 1'000'000);
         exposureUs_->setValue(settings.rgbExposureUs);
         frameRateLimit_->setValue(settings.rgbFrameRateLimitFps);
+        autoExposureMax_->setValue(settings.rgbAutoExposureMaxUs);
+        autoExposureMax_->setEnabled(settings.rgbAutoExposure);
+        gainMode_->setCurrentIndex(settings.rgbGainMode);
+        gainDb_->setValue(settings.rgbGainDb);
+        gainDb_->setEnabled(settings.rgbGainMode == 1);
+        autoGainMax_->setValue(settings.rgbAutoGainMaxDb);
+        autoGainMax_->setEnabled(settings.rgbGainMode == 2);
+        previewGamma_->setValue(settings.rgbPreviewGamma);
+        previewRed_->setValue(settings.rgbPreviewRed);
+        previewBlue_->setValue(settings.rgbPreviewBlue);
+        brightness_->setChecked(settings.rgbBrightnessMonitoring);
     }
 
     void refreshPreview() {
@@ -2280,6 +2465,7 @@ private:
     QLabel *preview_ = nullptr;
     QLabel *status_ = nullptr;
     QLabel *rgbStatus_ = nullptr;
+    QLabel *rgbImageStatus_ = nullptr;
     QLabel *counts_ = nullptr;
     QLabel *idleEdges_ = nullptr;
     QLabel *rgbCounts_ = nullptr;
@@ -2300,7 +2486,15 @@ private:
     QCheckBox *recordEvents_ = nullptr;
     QCheckBox *recordRgb_ = nullptr;
     QLineEdit *rgbSerial_ = nullptr;
-    QCheckBox *manualExposure_ = nullptr;
+    QComboBox *exposureMode_ = nullptr;
+    QSpinBox *autoExposureMax_ = nullptr;
+    QComboBox *gainMode_ = nullptr;
+    QDoubleSpinBox *gainDb_ = nullptr;
+    QDoubleSpinBox *autoGainMax_ = nullptr;
+    QDoubleSpinBox *previewGamma_ = nullptr;
+    QDoubleSpinBox *previewRed_ = nullptr;
+    QDoubleSpinBox *previewBlue_ = nullptr;
+    QCheckBox *brightness_ = nullptr;
     QCheckBox *ultraShort_ = nullptr;
     QSpinBox *exposureUs_ = nullptr;
     QSpinBox *frameRateLimit_ = nullptr;
