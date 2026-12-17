@@ -220,3 +220,56 @@ To compare SD card and SSD, collect several minutes of recordings with comparabl
 ## Verification status
 
 The implementation follows the [DVXplorer settings and trigger APIs](https://dv-processing.inivation.com/master/reading_data.html), [AEDAT4 writer API](https://dv-processing.inivation.com/master/writing_data.html) and the supplied Daheng Galaxy ARM64 headers/examples. This environment has no cameras, Qt development files or dv-processing C++ headers. The RGB translation unit was syntax-checked against the supplied SDK; a full app build, USB throughput, frame decoding, trigger capture, touch layout and long-duration storage tests must be run on the Pi. First check a short record/stop/playback cycle, RGB raw offsets and DV event counts; then inspect RGB gaps/queue overflows, I/O stalls, Pi temperature and relative DV capture lag in a longer simultaneous load.
+
+## Offline RGB/exposure event images (desktop)
+
+Copy a **paired** session folder from the Pi to the computer. The standalone
+Python script consumes its original recordings without changing them. On the
+desktop, install the dependencies (Python 3.11 is supported):
+
+```powershell
+python -m pip install aedat numpy opencv-python matplotlib
+```
+
+Choose the zero-based **frame_index** values from the RGB frame CSV:
+
+```powershell
+python scripts/accumulate_polarities.py "D:\recordings\my-session" --frames 0 25 100 --show
+```
+
+Omit **--show** to export without opening figure windows. Each selected pair
+produces a native-resolution RGB PNG, a native-resolution event PNG and a
+300 dpi side-by-side comparison PNG in **polarity_accumulations/** inside the
+session folder (or use **--output** to choose a different directory). The
+**selected_frames.csv** export records the source IDs, exposure bounds in
+DVXplorer microseconds, total ON/OFF events and pairing assumption.
+
+The script uses events in the half-open interval **[start_dvx_us, end_dvx_us)**,
+not a fixed preview interval or the time between RGB frames. Positive/ON
+events use cyan-blue (30, 205, 255), negative/OFF events use pink-red
+(255, 100, 160), and pixels without events are black. At a pixel with multiple
+events, the latest event determines the displayed colour, matching the Pi
+preview without its optional noise filter. This is a polarity visualization,
+not a signed count image. RGB is demosaiced from the saved BayerRG8 bytes and
+uses the recorded preview gamma and white balance; use **--linear-rgb** to
+omit those display corrections. Neither sensor image is spatially warped.
+
+**Frame association:** the RGB camera and DVXplorer do not share an internal
+timestamp clock. The RGB index starts at zero while the exposure index starts
+at one. By default the script assumes order-based correspondence
+(frame_index + 1 = window_index) only when counts agree, frame IDs are
+consecutive and synchronization anomaly counters are clear. Even then,
+matching counts do not prove association; verify the trigger/frame alignment
+before using these figures as synchronized results. If there is a known
+constant start-of-recording offset, set **--window-offset N** (window_index =
+frame_index + 1 + N). If gaps or edge errors occurred, supply individually
+verified correspondences:
+
+```powershell
+python scripts/accumulate_polarities.py "D:\recordings\my-session" --pair 25:27 100:103
+```
+
+Zero-duration exposure windows are rejected because the timestamp resolution
+does not determine a usable event interval. No spatial calibration is implied
+by the comparison. Run the synthetic tests with
+**python -m unittest discover -s tests -p test_accumulate_polarities.py**.
