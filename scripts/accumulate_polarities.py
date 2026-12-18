@@ -156,6 +156,19 @@ def accumulate(packets, intervals, width, height):
         on = off = 0
 
 
+def orient_events(image, flip="horizontal"):
+    """Reflect event coordinates for the beam-splitter view, preserving polarity."""
+    if flip == "horizontal":
+        return np.ascontiguousarray(image[:, ::-1])
+    if flip == "vertical":
+        return np.ascontiguousarray(image[::-1, :])
+    if flip == "both":
+        return np.ascontiguousarray(image[::-1, ::-1])
+    if flip == "none":
+        return image
+    raise ValueError(f"Unknown event flip: {flip}")
+
+
 def save_png(path, rgb):
     # imencode + tofile supports Windows paths containing non-ASCII characters.
     ok, encoded = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
@@ -202,6 +215,8 @@ def main():
     parser.add_argument("--window-offset", type=int, help="Verified offset from window_index = frame_index + 1")
     parser.add_argument("--output", type=Path, help="Output folder (default: session/polarity_accumulations)")
     parser.add_argument("--linear-rgb", action="store_true", help="Omit preview gamma and white balance")
+    parser.add_argument("--event-flip", choices=("horizontal", "vertical", "both", "none"),
+                        default="horizontal", help="Reflect event images (default: horizontal/left-right)")
     parser.add_argument("--show", action="store_true", help="Display each comparison figure")
     args = parser.parse_args()
     session = args.session
@@ -225,7 +240,7 @@ def main():
     print("Pairing by recorded order (not a verified hardware frame association)."
           if not args.pair and args.window_offset is None
           else "Using explicitly supplied frame/exposure correspondence.")
-    print("Event images are in native DVXplorer coordinates; no spatial warp is applied.")
+    print(f"Event orientation: {args.event_flip}; no spatial calibration or resampling applied.")
     width, height, packets = read_packets(session / "events.aedat4")
     output = args.output or session / "polarity_accumulations"
     output.mkdir(parents=True, exist_ok=True)
@@ -235,18 +250,19 @@ def main():
         writer = csv.writer(file)
         writer.writerow(["frame_index", "frame_id", "window_index", "start_dvx_us",
                          "end_dvx_us", "duration_us", "on_events", "off_events",
-                         "pairing", "rgb_display", "pixel_representation"])
+                         "pairing", "rgb_display", "pixel_representation", "event_flip"])
         for (frame, window), events, on, off in accumulate(packets, intervals, width, height):
             start, end = lookup[(frame, window)]
             rgb = read_rgb(raw, frames[frame], metadata, args.linear_rgb)
             stem = f"frame_{frame:06d}_window_{window:06d}"
             save_png(output / f"{stem}_rgb.png", rgb)
+            events = orient_events(events, args.event_flip)
             save_png(output / f"{stem}_events.png", events)
             save_comparison(output / f"{stem}_comparison.png", rgb, events, start, end, args.show)
             writer.writerow([frame, frames[frame]["frame_id"], window, start, end,
                              end-start, on, off, "explicit" if args.pair else
                              ("offset" if args.window_offset is not None else "order_assumed"),
-                             "linear" if args.linear_rgb else "preview_corrected", "last_event"])
+                             "linear" if args.linear_rgb else "preview_corrected", "last_event", args.event_flip])
             file.flush()
             print(f"Frame {frame} / window {window}: {end-start} us, "
                   f"{on:,} ON, {off:,} OFF")

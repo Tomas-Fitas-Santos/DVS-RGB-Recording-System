@@ -252,7 +252,10 @@ events, the latest event determines the displayed colour, matching the Pi
 preview without its optional noise filter. This is a polarity visualization,
 not a signed count image. RGB is demosaiced from the saved BayerRG8 bytes and
 uses the recorded preview gamma and white balance; use **--linear-rgb** to
-omit those display corrections. Neither sensor image is spatially warped.
+omit those display corrections. The event image is reflected left-to-right by
+default to compensate for the observed mirror orientation of the beam-splitter
+rig. Use **--event-flip none** for native sensor orientation, **vertical** for
+top-to-bottom, or **both** for both axes. No calibration or resampling is applied.
 
 **Frame association:** the RGB camera and DVXplorer do not share an internal
 timestamp clock. The RGB index starts at zero while the exposure index starts
@@ -273,3 +276,58 @@ Zero-duration exposure windows are rejected because the timestamp resolution
 does not determine a usable event interval. No spatial calibration is implied
 by the comparison. Run the synthetic tests with
 **python -m unittest discover -s tests -p test_accumulate_polarities.py**.
+
+### Convert an RGB raw recording to MP4
+
+With FFmpeg installed and available on the desktop PATH, run:
+
+```powershell
+python scripts/raw_to_mp4.py "D:\recordings\my-session\rgb.raw" --resolution 2048x1536 --fps 56
+```
+
+By default, the script saves **rgb.mp4** next to **rgb.raw**. Use **--output**
+to choose another MP4 path, **--crf** to adjust compression quality (18 by
+default), and **--overwrite** to replace an existing output. Use the actual
+recorded resolution and frame rate. The video assumes constant frame spacing,
+and applies display gamma correction (2.2 by default) using FFmpeg. Use **--gamma 1.0** to disable it or choose another value. This approximates the Pi preview brightness without its white balance correction. The raw recording remains unchanged.
+
+For lossless encoding of the demosaiced RGB frames:
+
+```powershell
+python scripts/raw_to_mp4.py "D:\recordings\my-session\rgb.raw" --resolution 2048x1536 --fps 56 --lossless --gamma 2.2 --output "D:\recordings\my-session\rgb_lossless.mp4"
+```
+
+This uses libx264rgb with CRF 0 and full RGB colour resolution (no YUV 4:2:0
+subsampling). Gamma is applied directly to RGB; **--gamma 1.0** preserves the
+linear demosaiced values. Lossless refers to encoding the resulting RGB
+frames, not to recovering the original Bayer samples. Expect much larger
+files and reduced hardware/player compatibility; VLC or FFplay can be used
+for playback. Keep **rgb.raw** as the scientific source.
+
+### Paired capture boundary verification
+
+Before starting the Daheng stream, the application now opens the exposure
+CSV and waits for 100 ms without queued DVXplorer triggers (with a one-second
+startup limit). Pending pre-acquisition trigger packets are discarded and
+counted in the session report. At a normal stop, the capture thread requests
+Daheng AcquisitionStop, continues retrieving in-flight frames until the
+RGB queue is quiet, and then lets the writer finish. The DVXplorer continues
+recording during this process and briefly afterward to retain late event
+and trigger packets.
+
+On the Pi, rebuild and record several short paired sessions (including
+immediate stop, repeated start/stop, and long exposure). Check:
+
+- **rgb_acquisition_stop_succeeded** and **rgb_shutdown_drain_completed**
+  are true.
+- **rgb_shutdown_frames_received** counts frames enqueued during the final
+  drain; **discarded_preview_triggers** counts discarded trigger records.
+- RGB frame IDs are contiguous, exposure windows have normal spacing, and
+  recorded RGB frame and complete exposure-window counts agree.
+- Neither camera reports errors; no incomplete frame, queue overflow,
+  unmatched/repeated edge, or unexpectedly open window is reported.
+
+The bounded quiet windows mitigate queued records but cannot prove frame-to-
+exposure association. Validate with the physical LED/trigger experiment.
+Galaxy AcquisitionStop followed by buffered GXGetImage retrieval must be
+confirmed against the installed SDK and actual Daheng camera.

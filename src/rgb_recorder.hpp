@@ -54,6 +54,9 @@ public:
         uint32_t width = 0;
         uint32_t height = 0;
         uint64_t frames = 0;
+        uint64_t shutdownFramesReceived = 0;
+        bool acquisitionStopSucceeded = false;
+        bool shutdownDrainCompleted = false;
         uint64_t missingFrameIds = 0;
         uint64_t incompleteFrames = 0;
         uint64_t queueOverflows = 0;
@@ -74,7 +77,8 @@ public:
     RgbRecorder(const RgbRecorder &) = delete;
     RgbRecorder &operator=(const RgbRecorder &) = delete;
 
-    void start();
+    // Called after configuration, immediately before starting the hardware stream.
+    void start(std::function<void()> beforeStream = {});
     Summary stop();
     Summary snapshot() const;
     // Keep acquisition running for exposure output while skipping RGB thumbnail work.
@@ -112,6 +116,7 @@ private:
     std::deque<Frame> queue_;
     Summary summary_;
     std::atomic<bool> stopping_{false};
+    bool captureDone_ = false; // Protected by mutex_; no more frames can be enqueued.
     std::atomic<bool> previewEnabled_{true};
     std::thread capture_;
     std::thread writer_;

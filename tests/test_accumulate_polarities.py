@@ -36,6 +36,18 @@ class AccumulationTests(unittest.TestCase):
         self.assertEqual(results[2][2:], (0, 0))
         self.assertFalse(results[2][1].any())
 
+    def test_event_orientation(self):
+        image = np.zeros((3, 5, 3), dtype=np.uint8)
+        image[0, 1] = ap.ON
+        image[2, 0] = ap.OFF
+        original = image.copy()
+        np.testing.assert_array_equal(ap.orient_events(image)[0, 3], ap.ON)
+        np.testing.assert_array_equal(ap.orient_events(image)[2, 4], ap.OFF)
+        np.testing.assert_array_equal(ap.orient_events(image, "vertical")[2, 1], ap.ON)
+        np.testing.assert_array_equal(ap.orient_events(image, "both")[2, 3], ap.ON)
+        np.testing.assert_array_equal(ap.orient_events(image, "none"), original)
+        np.testing.assert_array_equal(image, original)
+
     def test_bayer_rg_color_and_offset(self):
         bayer = np.tile(np.array([[200, 80], [80, 10]], dtype=np.uint8), (3, 3))
         row = dict(width=6, height=6, bytes=36, byte_offset=5,

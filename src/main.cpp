@@ -469,6 +469,7 @@ private:
         QString endUtc;
         quint64 events = 0;
         quint64 triggers = 0;
+        quint64 discardedPreviewTriggers = 0;
         fs::path monitorFile;
         QString monitorError;
         fs::path reportFile;
@@ -586,6 +587,10 @@ private:
             {"rgb_width", static_cast<int>(session.rgb.width)},
             {"rgb_height", static_cast<int>(session.rgb.height)},
             {"rgb_frames", static_cast<qint64>(session.rgb.frames)},
+            {"rgb_shutdown_frames_received", static_cast<qint64>(session.rgb.shutdownFramesReceived)},
+            {"rgb_acquisition_stop_succeeded", session.rgb.acquisitionStopSucceeded},
+            {"rgb_shutdown_drain_completed", session.rgb.shutdownDrainCompleted},
+            {"discarded_preview_triggers", static_cast<qint64>(session.discardedPreviewTriggers)},
             {"rgb_missing_frame_ids", static_cast<qint64>(session.rgb.missingFrameIds)},
             {"rgb_incomplete_frames", static_cast<qint64>(session.rgb.incompleteFrames)},
             {"rgb_queue_overflows", static_cast<qint64>(session.rgb.queueOverflows)},
@@ -801,6 +806,13 @@ private:
                 ? QString("- RGB capture start/end (UTC): %1 / %2")
                     .arg(QString::fromStdString(session.rgb.startUtc), QString::fromStdString(session.rgb.endUtc))
                 : QString("- RGB capture: not recorded"),
+            QString("- RGB graceful stop / drain complete / tail frames received: %1 / %2 / %3")
+                .arg(session.settings.recordRgb ? (session.rgb.acquisitionStopSucceeded ? "yes" : "no") : "not recorded",
+                    session.settings.recordRgb ? (session.rgb.shutdownDrainCompleted ? "yes" : "no") : "not recorded",
+                    session.settings.recordRgb ? groupedCount(session.rgb.shutdownFramesReceived) : "not recorded"),
+            QString("- Discarded pre-acquisition DV trigger records: %1")
+                .arg(session.settings.recordRgb && session.settings.recordEvents
+                    ? groupedCount(session.discardedPreviewTriggers) : "not recorded"),
             QString("- RGB exposure start/end edges in DVXplorer stream: %1 / %2")
                 .arg(session.settings.recordEvents && session.settings.recordRgb
                         ? groupedCount(session.exposureSync.starts) : "not recorded",
@@ -1344,6 +1356,151 @@ private:
                     lastMonitoring = now;
                 };
 
+                auto pollCamera = [&](bool updatePreview) {
+                    if (!camera) return false;
+                    bool receivedTriggers = false;
+                    if (auto events = camera->getNextEventBatch(); events && !events->isEmpty()) {
+                        if (writer) {
+                            const auto beforeWrite = current.storageMonitoring
+                                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                            writer->writeEvents(*events); // Native timestamps and all received events.
+                            session->events += events->size();
+                            if (current.storageMonitoring) {
+                                const double millis = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - beforeWrite).count();
+                                maxWriterCallMs = std::max(maxWriterCallMs, millis);
+                                writerTimeMs += millis;
+                            }
+                            if (current.performanceMonitoring || current.storageMonitoring) {
+                                const auto latestTimestampUs = events->getHighestTime();
+                                const auto arrival = std::chrono::steady_clock::now();
+                                if (!lagBaselineTimestampUs || (lagLastTimestampUs
+                                    && latestTimestampUs < *lagLastTimestampUs)) {
+                                    lagBaselineTimestampUs = latestTimestampUs;
+                                    lagBaselineHost = arrival;
+                                    latestCaptureLagMs = 0;
+                                    captureLagAbove50Ms = false;
+                                }
+                                else {
+                                    latestCaptureLagMs = std::max(0.0,
+                                        std::chrono::duration<double, std::milli>(arrival - lagBaselineHost).count()
+                                        - (latestTimestampUs - *lagBaselineTimestampUs) / 1000.0);
+                                }
+                                lagLastTimestampUs = latestTimestampUs;
+                                session->maxCaptureLagMs = std::max(
+                                    session->maxCaptureLagMs.value_or(0.0), *latestCaptureLagMs);
+                                maxCaptureLagIntervalMs = std::max(
+                                    maxCaptureLagIntervalMs.value_or(0.0), *latestCaptureLagMs);
+                                if (*latestCaptureLagMs >= 50.0 && !captureLagAbove50Ms) {
+                                    ++session->captureLagEpisodes50Ms;
+                                    captureLagAbove50Ms = true;
+                                }
+                                else if (*latestCaptureLagMs < 50.0) captureLagAbove50Ms = false;
+                            }
+                        }
+                        // Camera-timestamp peak counting remains active without a display.
+                        const size_t stride = updatePreview && previewEnabled_ && !previewRgb
+                            ? std::max<size_t>(1, events->size() / 12000) : 0;
+                        if (stride) {
+                            const auto highest = events->getHighestTime();
+                            if (newestPreviewTimestampUs && highest < *newestPreviewTimestampUs) {
+                                std::fill(eventPreviewTimes.begin(), eventPreviewTimes.end(),
+                                    std::numeric_limits<std::int64_t>::min());
+                            }
+                            newestPreviewTimestampUs = highest;
+                            lastPreviewEventArrival = std::chrono::steady_clock::now();
+                        }
+                        size_t position = 0;
+                        for (const auto &event : *events) {
+                            if (writer) {
+                                const auto timestampUs = event.timestamp();
+                                if (!firstEventTimestampUs || timestampUs < *firstEventTimestampUs) {
+                                    firstEventTimestampUs = timestampUs;
+                                    eventSecondBin = 0;
+                                    eventSecondCount = 0;
+                                    event10MsEndUs = timestampUs + 10'000;
+                                    event10MsCount = 0;
+                                }
+                                const auto bin = static_cast<quint64>(
+                                    (timestampUs - *firstEventTimestampUs) / 1'000'000);
+                                if (bin != eventSecondBin) {
+                                    eventSecondBin = bin;
+                                    eventSecondCount = 0;
+                                }
+                                session->peakEventsPerSecond = std::max(
+                                    session->peakEventsPerSecond, ++eventSecondCount);
+                                if (timestampUs >= event10MsEndUs || timestampUs < event10MsEndUs - 10'000) {
+                                    session->peakEventsPer10Ms = std::max(session->peakEventsPer10Ms, event10MsCount);
+                                    max10MsCountInterval = std::max(max10MsCountInterval, event10MsCount);
+                                    const auto tenMsBin = (timestampUs - *firstEventTimestampUs) / 10'000;
+                                    event10MsEndUs = *firstEventTimestampUs + (tenMsBin + 1) * 10'000;
+                                    event10MsCount = 0;
+                                }
+                                ++event10MsCount;
+                            }
+                            if (!stride) continue;
+                            if (position++ % stride != 0) {
+                                continue;
+                            }
+                            if (event.x() >= 0 && event.y() >= 0 && event.x() < eventWidth
+                                && event.y() < eventHeight) {
+                                const size_t pixel = size_t(event.y()) * eventWidth + event.x();
+                                if (event.timestamp() >= eventPreviewTimes[pixel]) {
+                                    eventPreviewTimes[pixel] = event.timestamp();
+                                    eventPreviewPolarities[pixel] = event.polarity();
+                                }
+                            }
+                        }
+                        if (writer) {
+                            session->peakEventsPer10Ms = std::max(session->peakEventsPer10Ms, event10MsCount);
+                            max10MsCountInterval = std::max(max10MsCountInterval, event10MsCount);
+                        }
+                    }
+                    if (auto triggers = camera->getNextTriggerBatch(); triggers && !triggers->empty()) {
+                        receivedTriggers = true;
+                        if (writer) {
+                            const auto beforeWrite = current.storageMonitoring
+                                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                            for (const auto &trigger : *triggers) {
+                                writer->writeTrigger(trigger);
+                                if (exposureLog) {
+                                    const auto type = trigger.type;
+                                    if (type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE
+                                        || type == dv::TriggerType::EXTERNAL_SIGNAL_RISING_EDGE) {
+                                        auto window = session->exposureSync.observe(
+                                            type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE,
+                                            trigger.timestamp);
+                                        if (window) {
+                                            *exposureLog << session->exposureSync.completeWindows << ',' << window->first
+                                                << ',' << window->second << ',' << window->second - window->first << '\n';
+                                            if (!exposureLog->good())
+                                                throw std::runtime_error("RGB exposure index write failed");
+                                        }
+                                    }
+                                }
+                            }
+                            session->triggers += triggers->size();
+                            if (current.storageMonitoring) {
+                                const double millis = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - beforeWrite).count();
+                                maxWriterCallMs = std::max(maxWriterCallMs, millis);
+                                writerTimeMs += millis;
+                            }
+                        }
+                        else {
+                            // Only external edges are useful for the idle wiring check.
+                            // The counts are deliberately separate from recorded triggers.
+                            for (const auto &trigger : *triggers) {
+                                if (trigger.type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE)
+                                    ++idleFallingEdges;
+                                else if (trigger.type == dv::TriggerType::EXTERNAL_SIGNAL_RISING_EDGE)
+                                    ++idleRisingEdges;
+                            }
+                        }
+                    }
+                    return receivedTriggers;
+                };
+
                 auto finish = [&](const QString &state, const QString &reason = QString{}) {
                     if (!session) {
                         return;
@@ -1351,7 +1508,17 @@ private:
                     QString outcome = state;
                     QString detail = reason;
                     if (rgb) {
-                        session->rgb = rgb->stop();
+                        if (state == "complete" && writer && camera && camera->isRunning()) {
+                            // Keep saving DV packets while the RGB producer drains its
+                            // final images and the writer flushes the queue.
+                            auto stopped = std::async(std::launch::async, [&] { return rgb->stop(); });
+                            while (stopped.wait_for(0ms) != std::future_status::ready) {
+                                if (camera->isRunning()) pollCamera(false);
+                                std::this_thread::sleep_for(1ms);
+                            }
+                            session->rgb = stopped.get();
+                        }
+                        else session->rgb = rgb->stop();
                         if (!session->rgb.error.empty()) {
                             outcome = "interrupted";
                             detail = QString::fromStdString(session->rgb.error);
@@ -1365,6 +1532,23 @@ private:
                                      groupedCount(session->rgb.incompleteFrames));
                         }
                         rgb.reset();
+                    }
+                    // Allow separately queued DV event and trigger packets to arrive
+                    // after the RGB hardware has stopped. Retain the events as well.
+                    if (state == "complete" && session->settings.recordRgb && writer && camera
+                        && camera->isRunning()) {
+                        const auto deadline = std::chrono::steady_clock::now() + 500ms;
+                        auto quietSince = std::chrono::steady_clock::now();
+                        while (camera->isRunning() && std::chrono::steady_clock::now() < deadline
+                            && std::chrono::steady_clock::now() - quietSince < 100ms) {
+                            if (pollCamera(false)) quietSince = std::chrono::steady_clock::now();
+                            std::this_thread::sleep_for(1ms);
+                        }
+                    }
+                    if (outcome == "complete" && session->settings.recordEvents
+                        && (!camera || !camera->isRunning())) {
+                        outcome = "interrupted";
+                        detail = "DVXplorer disconnected during recording finalization";
                     }
                     // The Daheng stream is stopped first, so no new exposure edges can
                     // arrive. Drain the DVXplorer's pending trigger packets before
@@ -1611,7 +1795,7 @@ private:
                             const fs::path output = sessionDirectory / "events.aedat4";
                             if (rgbPreviewAttempt.valid()) rgbPreviewAttempt.get();
                             rgbPreview.reset(); // Release the camera before opening the recording stream.
-                            if (current.recordEvents) (void)camera->getNextTriggerBatch(); // Discard idle preview edges.
+                            if (current.recordEvents && !current.recordRgb) (void)camera->getNextTriggerBatch();
                             idleFallingEdges = idleRisingEdges = 0;
                             if (current.recordEvents) writer.emplace(output.string(), *camera);
                             session.emplace();
@@ -1631,17 +1815,6 @@ private:
                                 }
                             }
                             if (current.recordEvents) session->dvUsbLink = dvxplorerUsbLink(camera->getCameraName());
-                            if (current.recordRgb) {
-                                rgb = std::make_unique<RgbRecorder>(sessionDirectory, current.rgbSerial.toStdString(),
-                                    previewEnabled_ && previewRgb ? rgbPreviewCallback : RgbRecorder::PreviewCallback{},
-                                    false, rgbOptions(current));
-                                rgb->start();
-                                emit rgbCameraStatus("RGB recording: " + QString::fromStdString(rgb->snapshot().serial));
-                                session->rgbRawFile = rgb->rawPath();
-                                session->rgbIndexFile = rgb->indexPath();
-                                session->rgb = rgb->snapshot();
-                            }
-                            else emit rgbCameraStatus("RGB recording disabled");
                             if (current.recordEvents && current.recordRgb) {
                                 session->rgbExposureFile = sessionDirectory / "rgb.exposures.csv";
                                 exposureLog.emplace(session->rgbExposureFile, std::ios::out | std::ios::trunc);
@@ -1649,6 +1822,38 @@ private:
                                 *exposureLog << "window_index,start_dvx_us,end_dvx_us,duration_us\n";
                                 if (!exposureLog->good()) throw std::runtime_error("Cannot write RGB exposure index");
                             }
+                            if (current.recordRgb) {
+                                rgb = std::make_unique<RgbRecorder>(sessionDirectory, current.rgbSerial.toStdString(),
+                                    previewEnabled_ && previewRgb ? rgbPreviewCallback : RgbRecorder::PreviewCallback{},
+                                    false, rgbOptions(current));
+                                rgb->start([&] {
+                                    if (!current.recordEvents) return;
+                                    // A single getNextTriggerBatch() only discards one
+                                    // packet; delayed preview edges can still remain.
+                                    // At this point the old preview is closed and the
+                                    // new RGB stream has not yet started.
+                                    const auto deadline = std::chrono::steady_clock::now() + 1s;
+                                    auto quietSince = std::chrono::steady_clock::now();
+                                    while (std::chrono::steady_clock::now() - quietSince < 100ms) {
+                                        if (!camera->isRunning())
+                                            throw std::runtime_error("DVXplorer disconnected before RGB acquisition");
+                                        if (std::chrono::steady_clock::now() >= deadline)
+                                            throw std::runtime_error("Preview trigger queue did not become quiet before RGB acquisition");
+                                        if (auto pending = camera->getNextTriggerBatch(); pending && !pending->empty()) {
+                                            session->discardedPreviewTriggers += pending->size();
+                                            quietSince = std::chrono::steady_clock::now();
+                                        }
+                                        // Discard pre-acquisition event packets too.
+                                        (void)camera->getNextEventBatch();
+                                        std::this_thread::sleep_for(1ms);
+                                    }
+                                });
+                                emit rgbCameraStatus("RGB recording: " + QString::fromStdString(rgb->snapshot().serial));
+                                session->rgbRawFile = rgb->rawPath();
+                                session->rgbIndexFile = rgb->indexPath();
+                                session->rgb = rgb->snapshot();
+                            }
+                            else emit rgbCameraStatus("RGB recording disabled");
                             session->startUtc = utcNow();
                             session->reportFile = sessionDirectory / "report.md";
                             session->storageDeviceName = storageDevice(directory);
@@ -1749,146 +1954,7 @@ private:
                         }
                     }
 
-                    if (camera) {
-                    if (auto events = camera->getNextEventBatch(); events && !events->isEmpty()) {
-                        if (writer) {
-                            const auto beforeWrite = current.storageMonitoring
-                                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                            writer->writeEvents(*events); // Native timestamps and all received events.
-                            session->events += events->size();
-                            if (current.storageMonitoring) {
-                                const double millis = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - beforeWrite).count();
-                                maxWriterCallMs = std::max(maxWriterCallMs, millis);
-                                writerTimeMs += millis;
-                            }
-                            if (current.performanceMonitoring || current.storageMonitoring) {
-                                const auto latestTimestampUs = events->getHighestTime();
-                                const auto arrival = std::chrono::steady_clock::now();
-                                if (!lagBaselineTimestampUs || (lagLastTimestampUs
-                                    && latestTimestampUs < *lagLastTimestampUs)) {
-                                    lagBaselineTimestampUs = latestTimestampUs;
-                                    lagBaselineHost = arrival;
-                                    latestCaptureLagMs = 0;
-                                    captureLagAbove50Ms = false;
-                                }
-                                else {
-                                    latestCaptureLagMs = std::max(0.0,
-                                        std::chrono::duration<double, std::milli>(arrival - lagBaselineHost).count()
-                                        - (latestTimestampUs - *lagBaselineTimestampUs) / 1000.0);
-                                }
-                                lagLastTimestampUs = latestTimestampUs;
-                                session->maxCaptureLagMs = std::max(
-                                    session->maxCaptureLagMs.value_or(0.0), *latestCaptureLagMs);
-                                maxCaptureLagIntervalMs = std::max(
-                                    maxCaptureLagIntervalMs.value_or(0.0), *latestCaptureLagMs);
-                                if (*latestCaptureLagMs >= 50.0 && !captureLagAbove50Ms) {
-                                    ++session->captureLagEpisodes50Ms;
-                                    captureLagAbove50Ms = true;
-                                }
-                                else if (*latestCaptureLagMs < 50.0) captureLagAbove50Ms = false;
-                            }
-                        }
-                        // Camera-timestamp peak counting remains active without a display.
-                        const size_t stride = previewEnabled_ && !previewRgb
-                            ? std::max<size_t>(1, events->size() / 12000) : 0;
-                        if (stride) {
-                            const auto highest = events->getHighestTime();
-                            if (newestPreviewTimestampUs && highest < *newestPreviewTimestampUs) {
-                                std::fill(eventPreviewTimes.begin(), eventPreviewTimes.end(),
-                                    std::numeric_limits<std::int64_t>::min());
-                            }
-                            newestPreviewTimestampUs = highest;
-                            lastPreviewEventArrival = std::chrono::steady_clock::now();
-                        }
-                        size_t position = 0;
-                        for (const auto &event : *events) {
-                            if (writer) {
-                                const auto timestampUs = event.timestamp();
-                                if (!firstEventTimestampUs || timestampUs < *firstEventTimestampUs) {
-                                    firstEventTimestampUs = timestampUs;
-                                    eventSecondBin = 0;
-                                    eventSecondCount = 0;
-                                    event10MsEndUs = timestampUs + 10'000;
-                                    event10MsCount = 0;
-                                }
-                                const auto bin = static_cast<quint64>(
-                                    (timestampUs - *firstEventTimestampUs) / 1'000'000);
-                                if (bin != eventSecondBin) {
-                                    eventSecondBin = bin;
-                                    eventSecondCount = 0;
-                                }
-                                session->peakEventsPerSecond = std::max(
-                                    session->peakEventsPerSecond, ++eventSecondCount);
-                                if (timestampUs >= event10MsEndUs || timestampUs < event10MsEndUs - 10'000) {
-                                    session->peakEventsPer10Ms = std::max(session->peakEventsPer10Ms, event10MsCount);
-                                    max10MsCountInterval = std::max(max10MsCountInterval, event10MsCount);
-                                    const auto tenMsBin = (timestampUs - *firstEventTimestampUs) / 10'000;
-                                    event10MsEndUs = *firstEventTimestampUs + (tenMsBin + 1) * 10'000;
-                                    event10MsCount = 0;
-                                }
-                                ++event10MsCount;
-                            }
-                            if (!previewEnabled_ || previewRgb) continue;
-                            if (position++ % stride != 0) {
-                                continue;
-                            }
-                            if (event.x() >= 0 && event.y() >= 0 && event.x() < eventWidth
-                                && event.y() < eventHeight) {
-                                const size_t pixel = size_t(event.y()) * eventWidth + event.x();
-                                if (event.timestamp() >= eventPreviewTimes[pixel]) {
-                                    eventPreviewTimes[pixel] = event.timestamp();
-                                    eventPreviewPolarities[pixel] = event.polarity();
-                                }
-                            }
-                        }
-                        if (writer) {
-                            session->peakEventsPer10Ms = std::max(session->peakEventsPer10Ms, event10MsCount);
-                            max10MsCountInterval = std::max(max10MsCountInterval, event10MsCount);
-                        }
-                    }
-                    if (auto triggers = camera->getNextTriggerBatch(); triggers && !triggers->empty()) {
-                        if (writer) {
-                            const auto beforeWrite = current.storageMonitoring
-                                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                            for (const auto &trigger : *triggers) {
-                                writer->writeTrigger(trigger);
-                                if (exposureLog) {
-                                    const auto type = trigger.type;
-                                    if (type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE
-                                        || type == dv::TriggerType::EXTERNAL_SIGNAL_RISING_EDGE) {
-                                        auto window = session->exposureSync.observe(
-                                            type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE,
-                                            trigger.timestamp);
-                                        if (window) {
-                                            *exposureLog << session->exposureSync.completeWindows << ',' << window->first
-                                                << ',' << window->second << ',' << window->second - window->first << '\n';
-                                            if (!exposureLog->good())
-                                                throw std::runtime_error("RGB exposure index write failed");
-                                        }
-                                    }
-                                }
-                            }
-                            session->triggers += triggers->size();
-                            if (current.storageMonitoring) {
-                                const double millis = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - beforeWrite).count();
-                                maxWriterCallMs = std::max(maxWriterCallMs, millis);
-                                writerTimeMs += millis;
-                            }
-                        }
-                        else {
-                            // Only external edges are useful for the idle wiring check.
-                            // The counts are deliberately separate from recorded triggers.
-                            for (const auto &trigger : *triggers) {
-                                if (trigger.type == dv::TriggerType::EXTERNAL_SIGNAL_FALLING_EDGE)
-                                    ++idleFallingEdges;
-                                else if (trigger.type == dv::TriggerType::EXTERNAL_SIGNAL_RISING_EDGE)
-                                    ++idleRisingEdges;
-                            }
-                        }
-                    }
-                    }
+                    pollCamera(true);
 
                     const auto now = std::chrono::steady_clock::now();
                     if (!session && camera && now - lastIdleEdgeStatus >= 500ms) {

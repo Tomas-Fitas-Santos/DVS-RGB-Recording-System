@@ -121,7 +121,7 @@ void RgbRecorder::sampleImageSettings() {
     update(summary_.lastGainDb, summary_.minGainDb, summary_.maxGainDb, gain);
 }
 
-void RgbRecorder::start() {
+void RgbRecorder::start(std::function<void()> beforeStream) {
     try {
         check(GXInitLib(), "GXInitLib");
         libraryOpen_ = true;
@@ -254,6 +254,7 @@ void RgbRecorder::start() {
             if (!index_) throw std::runtime_error("Cannot write RGB index header");
         }
         check(GXSetAcqusitionBufferNumber(device_, 16), "GXSetAcqusitionBufferNumber");
+        if (beforeStream) beforeStream();
         check(GXStreamOn(device_), "GXStreamOn");
         streamOn_ = true;
         summary_.startUtc = utcNow();
@@ -287,12 +288,48 @@ void RgbRecorder::captureLoop() noexcept {
         const auto red = rgbPreviewLut(options_.previewGamma, options_.previewRed);
         const auto green = rgbPreviewLut(options_.previewGamma, 1.0);
         const auto blue = rgbPreviewLut(options_.previewGamma, options_.previewBlue);
-        while (!stopping_) {
+        // Stop the sensor on this same SDK-owning thread, but keep the host
+        // stream open while completed/in-flight frames are retrieved.
+        using namespace std::chrono;
+        bool acquisitionStopped = false;
+        steady_clock::time_point drainDeadline{}, lastFrameArrival{};
+        milliseconds drainQuiet{200};
+        for (;;) {
+            if (stopping_ && !acquisitionStopped) {
+                {
+                    std::lock_guard lock(mutex_);
+                    if (previewOnly_ || !summary_.error.empty()) break;
+                    // In Standard mode an exposure can last up to one second.
+                    const auto exposureMs = static_cast<int64_t>(
+                        summary_.lastExposureUs.value_or(1'000'000.0) / 1000.0);
+                    drainQuiet = std::max(milliseconds{200}, milliseconds{exposureMs + 150});
+                    if (options_.autoExposure)
+                        drainQuiet = std::max(drainQuiet, milliseconds{options_.autoExposureMaxUs / 1000 + 150});
+                }
+                check(GXSendCommand(device_, GX_COMMAND_ACQUISITION_STOP), "AcquisitionStop");
+                acquisitionStopped = true;
+                {
+                    std::lock_guard lock(mutex_);
+                    summary_.acquisitionStopSucceeded = true;
+                }
+                lastFrameArrival = steady_clock::now();
+                drainDeadline = lastFrameArrival + seconds{4};
+            }
+            if (acquisitionStopped && steady_clock::now() >= drainDeadline)
+                throw std::runtime_error("RGB shutdown frame drain did not become quiet");
             GX_FRAME_DATA frame{};
             frame.pImgBuf = buffer.data();
             const auto status = GXGetImage(device_, &frame, 100);
-            if (status == GX_STATUS_TIMEOUT) continue;
+            if (status == GX_STATUS_TIMEOUT) {
+                if (acquisitionStopped && steady_clock::now() - lastFrameArrival >= drainQuiet) {
+                    std::lock_guard lock(mutex_);
+                    summary_.shutdownDrainCompleted = true;
+                    break;
+                }
+                continue;
+            }
             check(status, "GXGetImage");
+            if (acquisitionStopped) lastFrameArrival = steady_clock::now();
             if (frame.nStatus != GX_FRAME_STATUS_SUCCESS) {
                 std::lock_guard lock(mutex_);
                 ++summary_.incompleteFrames;
@@ -326,6 +363,7 @@ void RgbRecorder::captureLoop() noexcept {
                     }
                     else {
                         queue_.push_back(std::move(item));
+                        if (acquisitionStopped) ++summary_.shutdownFramesReceived;
                         summary_.queueDepth = queue_.size();
                         summary_.maxQueueDepth = std::max(summary_.maxQueueDepth, summary_.queueDepth);
                         previewAllowed = queue_.size() <= 4;
@@ -337,6 +375,7 @@ void RgbRecorder::captureLoop() noexcept {
                 }
                 ready_.notify_one();
             }
+            if (acquisitionStopped || stopping_) continue;
             const auto now = std::chrono::steady_clock::now();
             if (now - lastDiagnostics >= std::chrono::seconds(1)) {
                 if (options_.brightnessMonitoring) {
@@ -358,6 +397,11 @@ void RgbRecorder::captureLoop() noexcept {
         }
     }
     catch (const std::exception &e) { fail(e.what()); }
+    {
+        std::lock_guard lock(mutex_);
+        captureDone_ = true;
+    }
+    ready_.notify_all();
 }
 
 void RgbRecorder::writeLoop() noexcept {
@@ -367,7 +411,7 @@ void RgbRecorder::writeLoop() noexcept {
             uint64_t index = 0, offset = 0;
             {
                 std::unique_lock lock(mutex_);
-                ready_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                ready_.wait(lock, [this] { return captureDone_ || !queue_.empty(); });
                 if (queue_.empty()) break;
                 item = std::move(queue_.front());
                 queue_.pop_front();
@@ -403,6 +447,12 @@ RgbRecorder::Summary RgbRecorder::stop() {
     stopping_ = true;
     ready_.notify_all();
     if (capture_.joinable()) capture_.join();
+    // Also cover a failed startup where the capture thread was never created.
+    {
+        std::lock_guard lock(mutex_);
+        captureDone_ = true;
+    }
+    ready_.notify_all();
     if (writer_.joinable()) writer_.join();
     closeDevice();
     if (raw_.is_open()) raw_.close();
